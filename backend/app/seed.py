@@ -2,19 +2,14 @@ import os
 import json
 import bcrypt
 from datetime import datetime, timedelta
+from flask import current_app
 import app.models as models
 from app.models import (
     db, User, StudentProfile, Company, Internship,
-    Application, Interview, Offer, Notification
+    Application, ApplicationHistory, Interview, Offer, Notification
 )
 
-HistoryModel = next(
-    (
-        cls for name, cls in vars(models).items()
-        if isinstance(cls, type) and issubclass(cls, db.Model) and "History" in name
-    ),
-    None,
-)
+HistoryModel = ApplicationHistory
 
 
 def safe_create(model_cls, **kwargs):
@@ -104,8 +99,9 @@ COMPANIES_DATA = [
 
 
 def create_sample_pdf():
-    os.makedirs("uploads", exist_ok=True)
-    pdf_path = os.path.join("uploads", "suhani_resume_demo.pdf")
+    upload_dir = current_app.config.get("UPLOAD_FOLDER", "uploads")
+    os.makedirs(upload_dir, exist_ok=True)
+    pdf_path = os.path.join(upload_dir, "suhani_resume_demo.pdf")
     if not os.path.exists(pdf_path):
         minimal_pdf = (
             b"%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
@@ -158,12 +154,9 @@ def seed_initial_data():
         phone="+91 98765 43210",
         college="The National Institute of Engineering (NIE), Mysuru",
         branch="CSE",
-        grad_year=2028,
-        graduation_year=2028,
-        cgpa=9.15,
-        skills="Python, React, Java, C++, SQL, Machine Learning, Flask, Git",
-        portfolio_url="https://github.com/suhani-dev",
-        default_resume_path=sample_resume,
+        year="2nd Year",
+        skills_json=json.dumps(["Python", "React", "Java", "C++", "SQL", "Machine Learning", "Flask", "Git"]),
+        resume_url=sample_resume,
     ))
 
     internships_map = {}
@@ -243,21 +236,15 @@ def seed_initial_data():
             reference_id=ref_id,
             student_id=student.id,
             internship_id=intern.id,
-            full_name="Suhani R",
-            email="suhani@nie.ac.in",
-            phone="+91 98765 43210",
-            college="The National Institute of Engineering (NIE), Mysuru",
-            branch="CSE",
-            grad_year=2028,
-            graduation_year=2028,
-            cgpa=9.15,
-            skills="Python, React, Java, C++, SQL, Machine Learning",
-            cover_letter=f"Passionate CSE student excited to contribute to {comp_name}.",
             resume_path=sample_resume,
             ai_match_score=score,
             status=status,
-            hr_remarks=remarks,
-            submitted_at=now - timedelta(days=14 - idx),
+            feedback=remarks,
+            answers_json=json.dumps({
+                "projects_and_achievements": "Built full-stack web apps, ML classifiers, and open-source CLI tools.",
+                "why_hire_you": f"Passionate CSE student excited to contribute to {comp_name}.",
+            }),
+            applied_at=now - timedelta(days=14 - idx),
         )
         db.session.add(app_obj)
         db.session.flush()
@@ -270,7 +257,7 @@ def seed_initial_data():
                     application_id=app_obj.id,
                     status=st,
                     remarks=remarks if step_i == len(trail) - 1 else f"Moved to {st}",
-                    changed_at=now - timedelta(days=14 - idx - step_i),
+                    updated_at=now - timedelta(days=14 - idx - step_i),
                 ))
 
     db.session.add_all([

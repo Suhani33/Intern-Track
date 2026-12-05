@@ -16,7 +16,7 @@ import {
   PlusCircle,
 } from "lucide-react";
 
-const BACKEND_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:5000/api").replace(/\/api$/, "");
+const API_BASE = (api.defaults.baseURL || "/api").replace(/\/$/, "");
 
 export default function HRDashboard() {
   const navigate = useNavigate();
@@ -124,6 +124,8 @@ export default function HRDashboard() {
         return "bg-emerald-100 text-emerald-700";
       case "Rejected":
       case "Offer Declined":
+      case "Offer Expired":
+      case "Withdrawn":
         return "bg-rose-100 text-rose-700";
       default:
         return "bg-slate-100 text-slate-700";
@@ -274,9 +276,9 @@ export default function HRDashboard() {
 
                     <p className="text-xs text-slate-600">
                       {app.student_email}
-                      {app.college ? ` â€¢ ${app.college}` : ""}
+                      {app.college ? ` • ${app.college}` : ""}
                       {app.branch ? ` (${app.branch})` : ""}
-                      {app.cgpa ? ` â€¢ CGPA: ${app.cgpa}` : ""}
+                      {app.cgpa ? ` • CGPA: ${app.cgpa}` : ""}
                     </p>
 
                     {Array.isArray(app.skills) && app.skills.length > 0 && (
@@ -295,11 +297,11 @@ export default function HRDashboard() {
                     {app.resume_path && (
                       <div className="pt-1">
                         <a
-  href={`${BACKEND_URL}/uploads/${app.resume_path}`}
-  target="_blank"
-  rel="noreferrer"
-  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
->
+                          href={`${API_BASE}/uploads/${encodeURIComponent(app.resume_path)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
+                        >
                           <FileText className="w-3.5 h-3.5" /> View Uploaded Resume
                         </a>
                       </div>

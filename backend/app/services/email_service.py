@@ -1,3 +1,4 @@
+import html
 import os
 import smtplib
 from pathlib import Path
@@ -8,13 +9,13 @@ from flask_mail import Mail
 from app.models import db, Notification
 
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
-load_dotenv(dotenv_path=ENV_PATH, override=True)
+if ENV_PATH.exists():
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
 
 mail = Mail()
 
 
 def send_email(to_email: str, subject: str, body: str):
-    load_dotenv(dotenv_path=ENV_PATH, override=True)
     mail_user = os.getenv("MAIL_USERNAME", "").strip()
     mail_pass = os.getenv("MAIL_PASSWORD", "").strip().replace(" ", "")
     mail_server = os.getenv("MAIL_SERVER", "smtp.gmail.com").strip()
@@ -32,13 +33,14 @@ def send_email(to_email: str, subject: str, body: str):
         msg["To"] = to_email
         msg["Subject"] = subject
 
+        escaped_body = html.escape(body)
         html_body = (
             '<div style="font-family: Arial, sans-serif; max-width: 560px; '
             'margin: auto; border: 1px solid #e2e8f0; border-radius: 12px; '
             'padding: 24px;">'
             '<h2 style="color: #4f46e5; margin-top: 0;">InternTrack</h2>'
             '<p style="color: #1e293b; font-size: 15px; line-height: 1.6; '
-            f'white-space: pre-line;">{body}</p>'
+            f'white-space: pre-line;">{escaped_body}</p>'
             '<hr style="border: none; border-top: 1px solid #e2e8f0; '
             'margin: 20px 0;" />'
             '<p style="color: #64748b; font-size: 12px;">'

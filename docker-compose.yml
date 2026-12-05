@@ -5,17 +5,30 @@ services:
     ports:
       - "5000:5000"
     env_file:
-      - ./backend/.env
+      - path: ./backend/.env
+        required: false
+    environment:
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5175}
+      - CORS_ORIGINS=${CORS_ORIGINS:-*}
     volumes:
       - ./backend/instance:/app/instance
       - ./backend/uploads:/app/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: /api
     container_name: interntrack-frontend
     ports:
       - "5175:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped

@@ -2,25 +2,19 @@ import os
 import json
 import uuid
 from datetime import datetime
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from werkzeug.utils import secure_filename
-import app.models as models
 from app.models import (
     db, User, StudentProfile, Company, Internship,
-    Application, Interview, Offer, Notification
+    Application, ApplicationHistory, Interview, Offer, Notification
 )
+from app.services.ai_screener import calculate_resume_match
 from app.services.email_service import notify_user
 
 student_bp = Blueprint("student", __name__)
 
-HistoryModel = next(
-    (
-        cls for name, cls in vars(models).items()
-        if isinstance(cls, type) and issubclass(cls, db.Model) and "History" in name
-    ),
-    None,
-)
+HistoryModel = ApplicationHistory
 
 
 def safe_create(model_cls, **kwargs):
@@ -34,9 +28,32 @@ def parse_json_list(raw):
     if isinstance(raw, list):
         return raw
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return parsed
+        return [str(parsed)] if parsed else []
     except Exception:
         return [s.strip() for s in str(raw).split(",") if s.strip()]
+
+
+def _serialize_internship(intern):
+    return {
+        "id": intern.id,
+        "title": intern.title,
+        "description": intern.description,
+        "is_paid": intern.is_paid,
+        "stipend": intern.stipend,
+        "duration": intern.duration,
+        "work_mode": intern.work_mode,
+        "eligibility": intern.eligibility,
+        "required_skills": parse_json_list(intern.required_skills_json),
+        "deadline": intern.deadline,
+        "vacancies": intern.vacancies,
+        "applicant_count": len(intern.applications),
+        "hiring_stages": parse_json_list(intern.hiring_stages_json),
+        "required_docs": parse_json_list(intern.required_docs_json),
+        "instructions": intern.instructions,
+    }
 
 
 @student_bp.route("/companies", methods=["GET"])
@@ -58,22 +75,7 @@ def list_companies():
                 continue
             if paid == "false" and intern.is_paid:
                 continue
-            filtered_interns.append({
-                "id": intern.id,
-                "title": intern.title,
-                "description": intern.description,
-                "is_paid": intern.is_paid,
-                "stipend": intern.stipend,
-                "duration": intern.duration,
-                "work_mode": intern.work_mode,
-                "eligibility": intern.eligibility,
-                "required_skills": parse_json_list(intern.required_skills_json),
-                "deadline": intern.deadline,
-                "vacancies": intern.vacancies,
-                "hiring_stages": parse_json_list(intern.hiring_stages_json),
-                "required_docs": parse_json_list(intern.required_docs_json),
-                "instructions": intern.instructions,
-            })
+            filtered_interns.append(_serialize_internship(intern))
 
         if search:
             comp_match = search in comp.name.lower() or search in (comp.description or "").lower()
@@ -107,25 +109,7 @@ def get_company_detail(company_id):
         "logo_url": comp.logo_url,
         "description": comp.description,
         "website": comp.website,
-        "internships": [
-            {
-                "id": intern.id,
-                "title": intern.title,
-                "description": intern.description,
-                "is_paid": intern.is_paid,
-                "stipend": intern.stipend,
-                "duration": intern.duration,
-                "work_mode": intern.work_mode,
-                "eligibility": intern.eligibility,
-                "required_skills": parse_json_list(intern.required_skills_json),
-                "deadline": intern.deadline,
-                "vacancies": intern.vacancies,
-                "hiring_stages": parse_json_list(intern.hiring_stages_json),
-                "required_docs": parse_json_list(intern.required_docs_json),
-                "instructions": intern.instructions,
-            }
-            for intern in internships
-        ],
+        "internships": [_serialize_internship(intern) for intern in internships],
     }), 200
 
 
@@ -133,29 +117,15 @@ def get_company_detail(company_id):
 def get_internship(internship_id):
     intern = Internship.query.get_or_404(internship_id)
     comp = intern.company
-    return jsonify({
-        "id": intern.id,
-        "title": intern.title,
-        "description": intern.description,
-        "is_paid": intern.is_paid,
-        "stipend": intern.stipend,
-        "duration": intern.duration,
-        "work_mode": intern.work_mode,
-        "eligibility": intern.eligibility,
-        "required_skills": parse_json_list(intern.required_skills_json),
-        "deadline": intern.deadline,
-        "vacancies": intern.vacancies,
-        "hiring_stages": parse_json_list(intern.hiring_stages_json),
-        "required_docs": parse_json_list(intern.required_docs_json),
-        "instructions": intern.instructions,
-        "company": {
-            "id": comp.id,
-            "name": comp.name,
-            "logo_url": comp.logo_url,
-            "description": comp.description,
-            "website": comp.website,
-        } if comp else None,
-    }), 200
+    data = _serialize_internship(intern)
+    data["company"] = {
+        "id": comp.id,
+        "name": comp.name,
+        "logo_url": comp.logo_url,
+        "description": comp.description,
+        "website": comp.website,
+    } if comp else None
+    return jsonify(data), 200
 
 
 @student_bp.route("/internships/<int:internship_id>/apply", methods=["POST"])
@@ -172,63 +142,82 @@ def apply_internship(internship_id):
     if existing:
         return jsonify({"error": "You have already applied for this internship"}), 400
 
-    resume_filename = getattr(prof, "default_resume_path", "") if prof else ""
+    upload_dir = current_app.config["UPLOAD_FOLDER"]
+    os.makedirs(upload_dir, exist_ok=True)
+    resume_filename = getattr(prof, "resume_url", "") or ""
+    saved_resume_abs = os.path.join(upload_dir, resume_filename) if resume_filename else ""
+
     if "resume" in request.files and request.files["resume"].filename:
         f = request.files["resume"]
-        os.makedirs("uploads", exist_ok=True)
+        if not f.filename.lower().endswith(".pdf"):
+            return jsonify({"error": "Only PDF resumes are accepted"}), 400
         safe_name = f"{uuid.uuid4().hex[:8]}_{secure_filename(f.filename)}"
-        f.save(os.path.join("uploads", safe_name))
+        saved_resume_abs = os.path.join(upload_dir, safe_name)
+        f.save(saved_resume_abs)
         resume_filename = safe_name
 
-    form_data = request.form or (request.get_json(silent=True) or {})
-    projects = form_data.get("projects", "")
-    cover_letter = form_data.get("cover_letter") or form_data.get("why_hire") or ""
-    if projects:
-        cover_letter = f"Projects & Achievements:\n{projects}\n\nStatement:\n{cover_letter}"
+    if not resume_filename:
+        return jsonify({"error": "Resume PDF upload is mandatory"}), 400
 
-    req_skills = {s.lower() for s in parse_json_list(internship.required_skills_json)}
-    cand_skills_raw = getattr(prof, "skills", "") if prof else ""
-    cand_skills = {s.strip().lower() for s in str(cand_skills_raw).split(",") if s.strip()}
+    form_data = request.form or (request.get_json(silent=True) or {})
+    raw_answers = form_data.get("answers")
+    answers_obj = {}
+    if raw_answers:
+        if isinstance(raw_answers, dict):
+            answers_obj = raw_answers
+        else:
+            try:
+                answers_obj = json.loads(raw_answers)
+            except Exception:
+                answers_obj = {"raw": str(raw_answers)}
+    else:
+        projects = form_data.get("projects", "")
+        why_hire = form_data.get("cover_letter") or form_data.get("why_hire") or ""
+        answers_obj = {"projects_and_achievements": projects, "why_hire_you": why_hire}
+
+    req_skills_list = parse_json_list(internship.required_skills_json)
+    req_skills = {s.lower() for s in req_skills_list}
+    cand_skills_list = parse_json_list(getattr(prof, "skills_json", "[]") if prof else "[]")
+    cand_skills = {s.strip().lower() for s in cand_skills_list if s.strip()}
+
     if req_skills:
         overlap = len(req_skills & cand_skills) / len(req_skills)
-        ai_score = round(min(98.0, 72.0 + overlap * 26.0), 1)
+        skill_score = round(min(98.0, 72.0 + overlap * 26.0), 1)
     else:
-        ai_score = 85.0
+        skill_score = 85.0
+
+    pdf_score = 0.0
+    if saved_resume_abs and os.path.exists(saved_resume_abs):
+        pdf_score = calculate_resume_match(
+            saved_resume_abs, internship.title, internship.description, req_skills_list
+        )
+    ai_score = round(max(skill_score, min(98.0, 50.0 + pdf_score * 0.5)), 1) if pdf_score > 0 else skill_score
 
     ref_id = f"INT-{datetime.utcnow().year}-{uuid.uuid4().hex[:4].upper()}"
-    full_name = getattr(prof, "full_name", None) or user.email.split("@")[0]
+    full_name = (prof.full_name if (prof and prof.full_name) else None) or user.email.split("@")[0]
 
     app_obj = safe_create(
         Application,
         reference_id=ref_id,
         student_id=user.id,
         internship_id=internship.id,
-        full_name=full_name,
-        email=user.email,
-        phone=getattr(prof, "phone", ""),
-        college=getattr(prof, "college", ""),
-        branch=getattr(prof, "branch", ""),
-        grad_year=getattr(prof, "grad_year", 2028),
-        graduation_year=getattr(prof, "graduation_year", 2028),
-        cgpa=getattr(prof, "cgpa", 0.0),
-        skills=cand_skills_raw,
-        cover_letter=cover_letter,
-        resume_path=resume_filename or "uploaded_resume.pdf",
+        resume_path=resume_filename,
+        answers_json=json.dumps(answers_obj),
         ai_match_score=ai_score,
         status="Applied",
-        submitted_at=datetime.utcnow(),
+        applied_at=datetime.utcnow(),
     )
     db.session.add(app_obj)
     db.session.flush()
 
-    if HistoryModel is not None:
-        db.session.add(safe_create(
-            HistoryModel,
-            application_id=app_obj.id,
-            status="Applied",
-            remarks="Application submitted by candidate.",
-            changed_at=datetime.utcnow(),
-        ))
+    db.session.add(safe_create(
+        ApplicationHistory,
+        application_id=app_obj.id,
+        status="Applied",
+        remarks="Application submitted by candidate.",
+        updated_at=datetime.utcnow(),
+    ))
+    db.session.commit()
 
     comp_name = internship.company.name if internship.company else "Company"
     notify_user(
@@ -241,7 +230,6 @@ def apply_internship(internship_id):
             f"has been submitted successfully."
         ),
     )
-    db.session.commit()
 
     return jsonify({
         "message": "Application submitted successfully",
@@ -254,47 +242,41 @@ def apply_internship(internship_id):
 @jwt_required()
 def my_applications():
     user_id = int(get_jwt_identity())
-    query = Application.query.filter_by(student_id=user_id)
-    if hasattr(Application, "submitted_at"):
-        query = query.order_by(Application.submitted_at.desc())
-    elif hasattr(Application, "created_at"):
-        query = query.order_by(Application.created_at.desc())
-    apps = query.all()
+    apps = Application.query.filter_by(student_id=user_id).order_by(Application.applied_at.desc()).all()
 
     output = []
     for a in apps:
         intern = a.internship
         comp = intern.company if intern else None
-        history_items = []
-        if HistoryModel is not None:
-            h_query = HistoryModel.query.filter_by(application_id=a.id)
-            if hasattr(HistoryModel, "changed_at"):
-                h_query = h_query.order_by(HistoryModel.changed_at.asc())
-            elif hasattr(HistoryModel, "created_at"):
-                h_query = h_query.order_by(HistoryModel.created_at.asc())
-            rows = h_query.all()
-            history_items = [
-                {
-                    "status": getattr(h, "status", ""),
-                    "remarks": getattr(h, "remarks", ""),
-                    "changed_at": (
-                        h.changed_at.isoformat() if getattr(h, "changed_at", None)
-                        else (h.created_at.isoformat() if getattr(h, "created_at", None) else "")
-                    ),
-                }
-                for h in rows
-            ]
+        rows = (
+            ApplicationHistory.query.filter_by(application_id=a.id)
+            .order_by(ApplicationHistory.updated_at.asc())
+            .all()
+        )
+        history_items = [
+            {
+                "status": h.status,
+                "remarks": h.remarks,
+                "updated_at": h.updated_at.isoformat() if h.updated_at else "",
+                "changed_at": h.updated_at.isoformat() if h.updated_at else "",
+            }
+            for h in rows
+        ]
 
-        sub_dt = getattr(a, "submitted_at", None) or getattr(a, "created_at", None)
+        sub_dt = a.applied_at
+        role_title = intern.title if intern else ""
         output.append({
             "id": a.id,
-            "reference_id": getattr(a, "reference_id", f"APP-{a.id}"),
-            "status": getattr(a, "status", "Applied"),
-            "ai_match_score": getattr(a, "ai_match_score", 85.0),
-            "hr_remarks": getattr(a, "hr_remarks", ""),
-            "resume_path": getattr(a, "resume_path", ""),
+            "reference_id": a.reference_id,
+            "status": a.status,
+            "ai_match_score": a.ai_match_score,
+            "feedback": a.feedback or "",
+            "hr_remarks": a.feedback or "",
+            "resume_path": a.resume_path,
+            "applied_at": sub_dt.isoformat() if sub_dt else "",
             "submitted_at": sub_dt.isoformat() if sub_dt else "",
-            "internship_title": intern.title if intern else "",
+            "role": role_title,
+            "internship_title": role_title,
             "stipend": intern.stipend if intern else "",
             "duration": intern.duration if intern else "",
             "work_mode": intern.work_mode if intern else "",
@@ -304,6 +286,28 @@ def my_applications():
         })
 
     return jsonify(output), 200
+
+
+@student_bp.route("/applications/<int:app_id>/withdraw", methods=["POST"])
+@jwt_required()
+def withdraw_application(app_id):
+    user_id = int(get_jwt_identity())
+    app_obj = Application.query.get_or_404(app_id)
+    if app_obj.student_id != user_id:
+        return jsonify({"error": "Unauthorized"}), 403
+    if app_obj.status in ("Selected", "Rejected", "Withdrawn", "Offer Accepted"):
+        return jsonify({"error": f"Cannot withdraw application in '{app_obj.status}' state"}), 400
+
+    app_obj.status = "Withdrawn"
+    db.session.add(ApplicationHistory(
+        application_id=app_obj.id,
+        status="Withdrawn",
+        remarks="Application withdrawn by candidate.",
+        updated_at=datetime.utcnow(),
+    ))
+    db.session.commit()
+    return jsonify({"message": "Application withdrawn", "status": "Withdrawn"}), 200
+
 
 @student_bp.route("/interviews", methods=["GET"])
 @jwt_required()
@@ -318,13 +322,15 @@ def my_interviews():
         app_obj = Application.query.get(iv.application_id)
         intern = app_obj.internship if app_obj else None
         comp = intern.company if intern else None
+        role_title = intern.title if intern else ""
         results.append({
             "id": iv.id,
             "application_id": iv.application_id,
             "reference_id": app_obj.reference_id if app_obj else "",
             "company_name": comp.name if comp else "",
             "company_logo": comp.logo_url if comp else "",
-            "internship_title": intern.title if intern else "",
+            "role": role_title,
+            "internship_title": role_title,
             "round_name": iv.round_name,
             "scheduled_at": iv.scheduled_at,
             "meeting_link_or_venue": iv.meeting_link_or_venue,
@@ -348,9 +354,8 @@ def my_offers():
     dirty = False
 
     for of in offers:
-        # Automatically mark unresponded offers as expired if past acceptance_deadline
-        current_status = getattr(of, "status", "Offer Received")
-        if current_status == "Offer Received" and getattr(of, "acceptance_deadline", None):
+        current_status = of.status or "Offer Received"
+        if current_status == "Offer Received" and of.acceptance_deadline:
             try:
                 deadline_dt = datetime.strptime(str(of.acceptance_deadline)[:10], "%Y-%m-%d").date()
                 if today > deadline_dt:
@@ -363,9 +368,9 @@ def my_offers():
         app_obj = Application.query.get(of.application_id)
         intern = app_obj.internship if app_obj else None
         comp = intern.company if intern else None
+        role_title = intern.title if intern else ""
         docs = (
-            parse_json_list(getattr(of, "joining_docs_json", None))
-            or parse_json_list(getattr(of, "required_docs_json", None))
+            parse_json_list(of.joining_docs_json)
             or (parse_json_list(intern.required_docs_json) if intern else [])
             or ["College ID Card", "Government ID Proof", "Updated Resume"]
         )
@@ -375,16 +380,17 @@ def my_offers():
             "reference_id": app_obj.reference_id if app_obj else "",
             "company_name": comp.name if comp else "",
             "company_logo": comp.logo_url if comp else "",
-            "internship_title": intern.title if intern else "",
+            "role": role_title,
+            "internship_title": role_title,
             "stipend": of.stipend,
             "duration": of.duration,
             "acceptance_deadline": of.acceptance_deadline,
             "joining_date": of.joining_date,
             "joining_instructions": of.joining_instructions,
             "joining_docs": docs,
-            "offer_letter_url": getattr(of, "offer_letter_url", ""),
+            "offer_letter_url": of.offer_letter_url or "",
             "status": current_status,
-            "decision": getattr(of, "decision", current_status),
+            "decision": current_status,
         })
 
     if dirty:
@@ -402,25 +408,21 @@ def respond_offer(offer_id):
     if app_obj.student_id != user_id:
         return jsonify({"error": "Unauthorized"}), 403
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     raw_decision = (data.get("decision") or data.get("action") or "accept").strip().lower()
     is_accepted = raw_decision in ("accept", "accepted")
 
-    # Block acceptance if the mandatory response deadline has passed
-    if is_accepted and getattr(offer, "acceptance_deadline", None):
+    if is_accepted and offer.acceptance_deadline:
         try:
             deadline_dt = datetime.strptime(str(offer.acceptance_deadline)[:10], "%Y-%m-%d").date()
             if datetime.utcnow().date() > deadline_dt:
-                if hasattr(offer, "status"):
-                    offer.status = "Offer Expired"
-                if HistoryModel is not None:
-                    db.session.add(safe_create(
-                        HistoryModel,
-                        application_id=app_obj.id,
-                        status="Offer Expired",
-                        remarks=f"Offer lapsed after acceptance deadline ({offer.acceptance_deadline}).",
-                        changed_at=datetime.utcnow(),
-                    ))
+                offer.status = "Offer Expired"
+                db.session.add(ApplicationHistory(
+                    application_id=app_obj.id,
+                    status="Offer Expired",
+                    remarks=f"Offer lapsed after acceptance deadline ({offer.acceptance_deadline}).",
+                    updated_at=datetime.utcnow(),
+                ))
                 db.session.commit()
                 return jsonify({
                     "error": f"Offer acceptance deadline ({offer.acceptance_deadline}) has passed."
@@ -429,44 +431,45 @@ def respond_offer(offer_id):
             pass
 
     status_label = "Offer Accepted" if is_accepted else "Offer Declined"
-
-    if hasattr(offer, "decision"):
-        offer.decision = "Accepted" if is_accepted else "Declined"
-    if hasattr(offer, "status"):
-        offer.status = status_label
+    offer.status = status_label
     app_obj.status = status_label
 
-    if HistoryModel is not None:
-        db.session.add(safe_create(
-            HistoryModel,
-            application_id=app_obj.id,
-            status=status_label,
-            remarks=f"Candidate {'accepted' if is_accepted else 'declined'} the offer.",
-            changed_at=datetime.utcnow(),
-        ))
+    db.session.add(ApplicationHistory(
+        application_id=app_obj.id,
+        status=status_label,
+        remarks=f"Candidate {'accepted' if is_accepted else 'declined'} the offer.",
+        updated_at=datetime.utcnow(),
+    ))
 
     db.session.commit()
     return jsonify({"message": status_label, "status": status_label}), 200
+
 
 @student_bp.route("/notifications", methods=["GET"])
 @jwt_required()
 def get_notifications():
     user_id = int(get_jwt_identity())
-    query = Notification.query.filter_by(user_id=user_id)
-    if hasattr(Notification, "created_at"):
-        query = query.order_by(Notification.created_at.desc())
-    notifs = query.all()
+    notifs = Notification.query.filter_by(user_id=user_id).order_by(Notification.created_at.desc()).all()
     return jsonify([
         {
             "id": n.id,
-            "title": getattr(n, "title", ""),
-            "message": getattr(n, "message", ""),
-            "link": getattr(n, "link", ""),
-            "is_read": getattr(n, "is_read", False),
-            "created_at": n.created_at.isoformat() if getattr(n, "created_at", None) else "",
+            "title": n.title,
+            "message": n.message,
+            "is_read": n.is_read,
+            "created_at": n.created_at.isoformat() if n.created_at else "",
         }
         for n in notifs
     ]), 200
+
+
+@student_bp.route("/notifications/<int:notif_id>/read", methods=["POST"])
+@jwt_required()
+def mark_single_notification_read(notif_id):
+    user_id = int(get_jwt_identity())
+    notif = Notification.query.filter_by(id=notif_id, user_id=user_id).first_or_404()
+    notif.is_read = True
+    db.session.commit()
+    return jsonify({"message": "Marked as read"}), 200
 
 
 @student_bp.route("/notifications/read", methods=["POST"])

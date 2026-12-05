@@ -8,6 +8,10 @@ const STATUS_COLORS = {
   Assessment: "bg-purple-50 text-purple-700",
   Interview: "bg-amber-50 text-amber-700",
   Selected: "bg-emerald-50 text-emerald-700",
+  "Offer Received": "bg-emerald-50 text-emerald-700",
+  "Offer Accepted": "bg-emerald-100 text-emerald-800",
+  "Offer Declined": "bg-rose-50 text-rose-700",
+  "Offer Expired": "bg-rose-50 text-rose-700",
   Rejected: "bg-rose-50 text-rose-700",
   Withdrawn: "bg-gray-200 text-gray-600",
 };

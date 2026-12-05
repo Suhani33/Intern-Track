@@ -5,6 +5,8 @@ import api from "../../api/client";
 export default function ApplyForm() {
   const { internshipId } = useParams();
   const { state } = useLocation();
+  const [internship, setInternship] = useState(state?.intern || null);
+  const [company, setCompany] = useState(state?.company || null);
   const [profile, setProfile] = useState(null);
   const [projects, setProjects] = useState("");
   const [whyHire, setWhyHire] = useState("");
@@ -14,8 +16,17 @@ export default function ApplyForm() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    api.get("/auth/profile").then((res) => setProfile(res.data));
-  }, []);
+    api.get("/auth/profile").then((res) => setProfile(res.data)).catch(() => {});
+    if (!state?.intern) {
+      api
+        .get(`/student/internships/${internshipId}`)
+        .then((res) => {
+          setInternship(res.data);
+          if (res.data?.company) setCompany(res.data.company);
+        })
+        .catch(() => {});
+    }
+  }, [internshipId, state]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -52,7 +63,7 @@ export default function ApplyForm() {
   return (
     <div className="max-w-2xl mx-auto my-8 bg-white p-8 rounded-2xl border border-slate-200">
       <h1 className="text-xl font-bold mb-1">
-        Apply for {state?.intern?.title || "Internship"} {state?.company?.name ? `at ${state.company.name}` : ""}
+        Apply for {internship?.title || "Internship"} {company?.name ? `at ${company.name}` : ""}
       </h1>
       <p className="text-xs text-slate-500 mb-6">Personal and educational details are pre-filled from your profile.</p>
 

@@ -12,8 +12,13 @@ export default function ForgotPassword() {
 
   const requestOtp = async (e) => {
     e.preventDefault();
-    await api.post("/auth/forgot-password", { email });
-    setStep(2);
+    setError("");
+    try {
+      await api.post("/auth/forgot-password", { email });
+      setStep(2);
+    } catch (err) {
+      setError(err.response?.data?.error || "Failed to send reset OTP");
+    }
   };
 
   const resetPw = async (e) => {

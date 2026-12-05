@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timedelta
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import get_jwt_identity
 from app.models import db, User, Company, Internship, Application, ApplicationHistory, Interview, Offer
 from app.utils.decorators import role_required
@@ -14,6 +14,14 @@ def safe_create(model_cls, **kwargs):
     return model_cls(**{k: v for k, v in kwargs.items() if k in valid_cols})
 
 
+def _get_owned_application(app_id, hr_id):
+    app_record = Application.query.get_or_404(app_id)
+    comp = app_record.internship.company if app_record.internship else None
+    if not comp or comp.hr_user_id != hr_id:
+        return None, (jsonify({"error": "Access forbidden: application belongs to another company"}), 403)
+    return app_record, None
+
+
 @company_bp.route("/profile", methods=["GET", "POST"])
 @role_required("hr")
 def company_profile():
@@ -21,12 +29,15 @@ def company_profile():
     company = Company.query.filter_by(hr_user_id=hr_id).first()
 
     if request.method == "POST":
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         if not company:
+            name = (data.get("name") or "").strip()
+            if not name:
+                return jsonify({"error": "Company name is required"}), 400
             company = Company(
                 hr_user_id=hr_id,
-                name=data["name"],
-                logo_url=data.get("logo_url", "https://logo.clearbit.com/google.com"),
+                name=name,
+                logo_url=data.get("logo_url") or "https://www.google.com/s2/favicons?domain=example.com&sz=128",
                 description=data.get("description", ""),
                 website=data.get("website", ""),
                 is_verified=False,
@@ -61,19 +72,24 @@ def manage_internships():
         return jsonify({"error": "Create company profile first"}), 400
 
     if request.method == "POST":
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
+        required_fields = ["title", "description", "duration", "work_mode", "eligibility", "deadline"]
+        missing = [f for f in required_fields if not str(data.get(f, "")).strip()]
+        if missing:
+            return jsonify({"error": f"Missing required fields: {', '.join(missing)}"}), 400
+
         intern = Internship(
             company_id=company.id,
             title=data["title"],
             description=data["description"],
-            is_paid=data.get("is_paid", True),
+            is_paid=bool(data.get("is_paid", True)),
             stipend=data.get("stipend", "Unpaid"),
             duration=data["duration"],
             work_mode=data["work_mode"],
             eligibility=data["eligibility"],
             required_skills_json=json.dumps(data.get("required_skills", [])),
             deadline=data["deadline"],
-            vacancies=data.get("vacancies", 1),
+            vacancies=int(data.get("vacancies", 1) or 1),
             hiring_stages_json=json.dumps(data.get("hiring_stages", ["Resume Screening", "Technical Interview", "HR Round"])),
             required_docs_json=json.dumps(data.get("required_docs", ["Resume"])),
             instructions=data.get("instructions", ""),
@@ -101,13 +117,16 @@ def manage_internships():
 @role_required("hr")
 def company_applications():
     hr_id = int(get_jwt_identity())
-    company = Company.query.filter_by(hr_user_id=hr_id).first_or_404()
+    company = Company.query.filter_by(hr_user_id=hr_id).first()
+    if not company:
+        return jsonify([]), 200
+
     apps = []
     for intern in company.internships:
         for a in intern.applications:
             student = User.query.get(a.student_id)
-            prof = getattr(student, "student_profile", None)
-            raw_skills = getattr(prof, "skills_json", None) or getattr(prof, "skills", "[]") if prof else "[]"
+            prof = getattr(student, "student_profile", None) if student else None
+            raw_skills = getattr(prof, "skills_json", "[]") if prof else "[]"
             try:
                 skills_list = json.loads(raw_skills) if isinstance(raw_skills, str) and raw_skills.startswith("[") else [
                     s.strip() for s in str(raw_skills).split(",") if s.strip()
@@ -122,16 +141,16 @@ def company_applications():
                 "stipend": intern.stipend,
                 "duration": intern.duration,
                 "work_mode": intern.work_mode,
-                "student_name": (prof.full_name if (prof and prof.full_name) else None) or getattr(a, "full_name", None) or student.email,
-                "student_email": student.email,
+                "student_name": (prof.full_name if (prof and prof.full_name) else None) or (student.email if student else "Candidate"),
+                "student_email": student.email if student else "",
                 "college": getattr(prof, "college", "") if prof else "",
                 "branch": getattr(prof, "branch", "") if prof else "",
-                "cgpa": getattr(prof, "cgpa", "") if prof else "",
+                "year": getattr(prof, "year", "") if prof else "",
                 "skills": skills_list,
                 "ai_match_score": a.ai_match_score,
                 "status": a.status,
                 "resume_path": a.resume_path,
-                "feedback": getattr(a, "feedback", ""),
+                "feedback": a.feedback or "",
             })
     apps.sort(key=lambda x: x["ai_match_score"], reverse=True)
     return jsonify(apps), 200
@@ -140,13 +159,19 @@ def company_applications():
 @company_bp.route("/applications/<int:app_id>/status", methods=["PUT"])
 @role_required("hr")
 def update_application_status(app_id):
-    data = request.get_json() or {}
-    new_status = data["status"]
+    hr_id = int(get_jwt_identity())
+    app_record, err = _get_owned_application(app_id, hr_id)
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    new_status = (data.get("status") or "").strip()
+    if not new_status:
+        return jsonify({"error": "Status is required"}), 400
     remarks = data.get("remarks", "")
 
-    app_record = Application.query.get_or_404(app_id)
     app_record.status = new_status
-    if remarks and hasattr(app_record, "feedback"):
+    if remarks:
         app_record.feedback = remarks
 
     db.session.add(ApplicationHistory(application_id=app_record.id, status=new_status, remarks=remarks))
@@ -155,20 +180,25 @@ def update_application_status(app_id):
     student = User.query.get(app_record.student_id)
     company_name = app_record.internship.company.name
     role = app_record.internship.title
-    notify_user(
-        student.id,
-        student.email,
-        f"Application Update ({new_status}): {role} at {company_name}",
-        f"Your application {app_record.reference_id} for {role} at {company_name} is now '{new_status}'. {remarks}"
-    )
+    if student:
+        notify_user(
+            student.id,
+            student.email,
+            f"Application Update ({new_status}): {role} at {company_name}",
+            f"Your application {app_record.reference_id} for {role} at {company_name} is now '{new_status}'. {remarks}"
+        )
     return jsonify({"message": f"Status updated to {new_status}"}), 200
 
 
 @company_bp.route("/applications/<int:app_id>/interview", methods=["POST"])
 @role_required("hr")
 def schedule_interview(app_id):
-    data = request.get_json() or {}
-    app_record = Application.query.get_or_404(app_id)
+    hr_id = int(get_jwt_identity())
+    app_record, err = _get_owned_application(app_id, hr_id)
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
     app_record.status = "Interview"
 
     round_name = data.get("round_name") or "Technical Interview"
@@ -195,10 +225,11 @@ def schedule_interview(app_id):
     db.session.commit()
 
     student = User.query.get(app_record.student_id)
-    prof = getattr(student, "student_profile", None)
-    candidate_name = (prof.full_name if (prof and prof.full_name) else None) or getattr(app_record, "full_name", None) or student.email
+    prof = getattr(student, "student_profile", None) if student else None
+    candidate_name = (prof.full_name if (prof and prof.full_name) else None) or (student.email if student else "Candidate")
     company_name = app_record.internship.company.name
     role_title = app_record.internship.title
+    frontend_url = current_app.config.get("FRONTEND_URL", "http://127.0.0.1:5175")
 
     email_subject = f"Interview Invitation: {role_title} at {company_name} ({round_name})"
     email_body = (
@@ -213,21 +244,26 @@ def schedule_interview(app_id):
         f"• Response / Confirmation Deadline: {response_deadline}\n"
         f"• Instructions: {instructions}\n\n"
         f"ACTION REQUIRED:\n"
-        f"Please review your interview schedule on InternTrack (http://127.0.0.1:5175/interviews) "
+        f"Please review your interview schedule on InternTrack ({frontend_url}/interviews) "
         f"and confirm your availability before {response_deadline}.\n\n"
         f"Best regards,\n"
         f"{company_name} Recruitment Team via InternTrack"
     )
 
-    notify_user(student.id, student.email, email_subject, email_body)
+    if student:
+        notify_user(student.id, student.email, email_subject, email_body)
     return jsonify({"message": "Interview scheduled and email sent!"}), 201
 
 
 @company_bp.route("/applications/<int:app_id>/offer", methods=["POST"])
 @role_required("hr")
 def issue_offer(app_id):
+    hr_id = int(get_jwt_identity())
+    app_record, err = _get_owned_application(app_id, hr_id)
+    if err:
+        return err
+
     data = request.get_json(silent=True) or {}
-    app_record = Application.query.get_or_404(app_id)
     app_record.status = "Selected"
 
     intern = app_record.internship
@@ -263,10 +299,8 @@ def issue_offer(app_id):
         existing_offer.acceptance_deadline = acceptance_deadline
         existing_offer.joining_date = joining_date
         existing_offer.joining_instructions = joining_instructions
-        if hasattr(existing_offer, "joining_docs_json"):
-            existing_offer.joining_docs_json = json.dumps(joining_docs)
-        if hasattr(existing_offer, "status"):
-            existing_offer.status = "Offer Received"
+        existing_offer.joining_docs_json = json.dumps(joining_docs)
+        existing_offer.status = "Offer Received"
     else:
         offer = safe_create(
             Offer,
@@ -278,7 +312,6 @@ def issue_offer(app_id):
             joining_date=joining_date,
             joining_instructions=joining_instructions,
             joining_docs_json=json.dumps(joining_docs),
-            required_docs_json=json.dumps(joining_docs),
             status="Offer Received",
         )
         db.session.add(offer)
@@ -291,10 +324,11 @@ def issue_offer(app_id):
     db.session.commit()
 
     student = User.query.get(app_record.student_id)
-    prof = getattr(student, "student_profile", None)
-    candidate_name = (prof.full_name if (prof and prof.full_name) else None) or getattr(app_record, "full_name", None) or student.email
+    prof = getattr(student, "student_profile", None) if student else None
+    candidate_name = (prof.full_name if (prof and prof.full_name) else None) or (student.email if student else "Candidate")
     company_name = company.name
     role_title = intern.title
+    frontend_url = current_app.config.get("FRONTEND_URL", "http://127.0.0.1:5175")
 
     email_subject = f"Official Internship Offer Letter: {role_title} at {company_name} [Respond by {acceptance_deadline}]"
     email_body = (
@@ -315,7 +349,7 @@ def issue_offer(app_id):
         f"• Onboarding Instructions: {joining_instructions}\n"
         f"==================================================================\n\n"
         f"ACTION REQUIRED:\n"
-        f"Please log in to your InternTrack portal (http://127.0.0.1:5175/offers) and formally accept "
+        f"Please log in to your InternTrack portal ({frontend_url}/offers) and formally accept "
         f"or decline this offer on or before {acceptance_deadline}. Offers not confirmed by "
         f"{acceptance_deadline} may expire automatically.\n\n"
         f"We look forward to welcoming you to {company_name}!\n\n"
@@ -324,9 +358,10 @@ def issue_offer(app_id):
         f"{company_name} | InternTrack Portal"
     )
 
-    notify_user(student.id, student.email, email_subject, email_body)
+    if student:
+        notify_user(student.id, student.email, email_subject, email_body)
     return jsonify({
-        "message": f"Offer letter auto-generated and emailed to {student.email}!",
+        "message": f"Offer letter auto-generated and emailed to {student.email if student else 'candidate'}!",
         "acceptance_deadline": acceptance_deadline,
         "joining_date": joining_date,
     }), 201

@@ -1,3 +1,4 @@
+import json
 import random
 from datetime import datetime, timedelta
 import bcrypt
@@ -9,19 +10,37 @@ from app.services.email_service import notify_user, send_email
 auth_bp = Blueprint("auth", __name__)
 
 
-def parse_grad_year(val):
+def generate_otp():
+    return f"{random.randint(100000, 999999)}"
+
+
+def _parse_skills(raw):
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(s).strip() for s in raw if str(s).strip()]
     try:
-        return int(str(val).strip())
-    except (ValueError, TypeError):
-        return 2028
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(s).strip() for s in parsed if str(s).strip()]
+    except Exception:
+        pass
+    return [s.strip() for s in str(raw).split(",") if s.strip()]
+
+
+def _serialize_skills(raw):
+    return json.dumps(_parse_skills(raw))
 
 
 @auth_bp.route("/register", methods=["POST"])
 def register():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
-    role = data.get("role", "student")
+    role = (data.get("role") or "student").strip().lower()
+
+    if role not in ("student", "hr"):
+        return jsonify({"error": "Invalid role. Allowed roles: student, hr"}), 400
 
     if not email or not password:
         return jsonify({"error": "Email and password are required"}), 400
@@ -31,7 +50,7 @@ def register():
         return jsonify({"error": "Email already registered"}), 400
 
     pw_hash = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-    otp = f"{random.randint(100000, 999999)}"
+    otp = generate_otp()
     expiry = datetime.utcnow() + timedelta(minutes=10)
 
     if existing:
@@ -52,19 +71,27 @@ def register():
         db.session.add(user)
         db.session.flush()
 
-        if role == "student":
-            valid_cols = {c.key for c in StudentProfile.__table__.columns}
-            prof_data = {
-                "user_id": user.id,
-                "full_name": data.get("full_name", "Student"),
-                "phone": data.get("phone", ""),
-                "college": data.get("college", ""),
-                "branch": data.get("branch", ""),
-                "grad_year": parse_grad_year(data.get("grad_year")),
-                "graduation_year": parse_grad_year(data.get("grad_year")),
-                "skills": data.get("skills", ""),
-            }
-            db.session.add(StudentProfile(**{k: v for k, v in prof_data.items() if k in valid_cols}))
+    if role == "student":
+        prof = StudentProfile.query.filter_by(user_id=user.id).first()
+        if not prof:
+            prof = StudentProfile(
+                user_id=user.id,
+                full_name=data.get("full_name", "Student"),
+                phone=data.get("phone", ""),
+                college=data.get("college", ""),
+                branch=data.get("branch", ""),
+                year=data.get("year", ""),
+                skills_json=_serialize_skills(data.get("skills", [])),
+            )
+            db.session.add(prof)
+        else:
+            prof.full_name = data.get("full_name", prof.full_name)
+            prof.phone = data.get("phone", prof.phone)
+            prof.college = data.get("college", prof.college)
+            prof.branch = data.get("branch", prof.branch)
+            prof.year = data.get("year", prof.year)
+            if "skills" in data:
+                prof.skills_json = _serialize_skills(data.get("skills"))
 
     db.session.commit()
 
@@ -76,14 +103,21 @@ def register():
 
     return jsonify({"message": "OTP sent to email", "email": email}), 201
 
+
 @auth_bp.route("/verify-otp", methods=["POST"])
 def verify_otp():
-    data = request.get_json()
-    email = data.get("email", "").strip().lower()
-    otp = data.get("otp", "").strip()
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    otp = (data.get("otp") or "").strip()
 
     user = User.query.filter_by(email=email).first()
-    if not user or user.otp_code != otp or datetime.utcnow() > user.otp_expiry:
+    if (
+        not user
+        or not user.otp_code
+        or user.otp_code != otp
+        or not user.otp_expiry
+        or datetime.utcnow() > user.otp_expiry
+    ):
         return jsonify({"error": "Invalid or expired OTP"}), 400
 
     user.is_verified = True
@@ -95,9 +129,12 @@ def verify_otp():
 
 @auth_bp.route("/login", methods=["POST"])
 def login():
-    data = request.get_json()
-    email = data.get("email", "").strip().lower()
-    password = data.get("password", "")
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+
+    if not email or not password:
+        return jsonify({"error": "Email and password are required"}), 400
 
     user = User.query.filter_by(email=email).first()
     if not user or not bcrypt.checkpw(password.encode("utf-8"), user.password_hash.encode("utf-8")):
@@ -115,8 +152,9 @@ def login():
 
 @auth_bp.route("/forgot-password", methods=["POST"])
 def forgot_password():
-    email = request.get_json().get("email", "").strip().lower()
-    user = User.query.filter_by(email=email).first()
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    user = User.query.filter_by(email=email).first() if email else None
     if user:
         otp = generate_otp()
         user.otp_code = otp
@@ -128,13 +166,22 @@ def forgot_password():
 
 @auth_bp.route("/reset-password", methods=["POST"])
 def reset_password():
-    data = request.get_json()
-    email = data.get("email", "").strip().lower()
-    otp = data.get("otp", "").strip()
-    new_password = data.get("new_password", "")
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    otp = (data.get("otp") or "").strip()
+    new_password = data.get("new_password") or ""
+
+    if not email or not otp or not new_password:
+        return jsonify({"error": "Email, OTP, and new password are required"}), 400
 
     user = User.query.filter_by(email=email).first()
-    if not user or user.otp_code != otp or datetime.utcnow() > user.otp_expiry:
+    if (
+        not user
+        or not user.otp_code
+        or user.otp_code != otp
+        or not user.otp_expiry
+        or datetime.utcnow() > user.otp_expiry
+    ):
         return jsonify({"error": "Invalid or expired OTP"}), 400
 
     user.password_hash = bcrypt.hashpw(new_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
@@ -152,25 +199,18 @@ def profile():
     prof = StudentProfile.query.filter_by(user_id=user.id).first()
 
     if request.method == "PUT":
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         if not prof:
-            prof = StudentProfile(user_id=user.id)
+            prof = StudentProfile(user_id=user.id, full_name=data.get("full_name") or user.email.split("@")[0])
             db.session.add(prof)
-        for field in [
-            "full_name", "phone", "college", "branch",
-            "year", "grad_year", "graduation_year",
-            "cgpa", "skills", "portfolio_url"
-        ]:
-            if field in data and hasattr(prof, field):
-                val = ", ".join(data[field]) if isinstance(data[field], list) else data[field]
-                setattr(prof, field, val)
+        for field in ["full_name", "phone", "college", "branch", "year"]:
+            if field in data:
+                setattr(prof, field, data[field] or "")
+        if "skills" in data:
+            prof.skills_json = _serialize_skills(data["skills"])
         db.session.commit()
 
-    raw_skills = getattr(prof, "skills", "") if prof else ""
-    if isinstance(raw_skills, list):
-        skills_list = raw_skills
-    else:
-        skills_list = [s.strip() for s in str(raw_skills or "").split(",") if s.strip()]
+    skills_list = _parse_skills(getattr(prof, "skills_json", "[]") if prof else "[]")
 
     profile_dict = {
         "full_name": getattr(prof, "full_name", "") if prof else "",
@@ -178,11 +218,8 @@ def profile():
         "college": getattr(prof, "college", "") if prof else "",
         "branch": getattr(prof, "branch", "") if prof else "",
         "year": getattr(prof, "year", "") if prof else "",
-        "grad_year": getattr(prof, "grad_year", getattr(prof, "graduation_year", 2028)) if prof else 2028,
-        "cgpa": getattr(prof, "cgpa", 0.0) if prof else 0.0,
         "skills": skills_list,
-        "portfolio_url": getattr(prof, "portfolio_url", "") if prof else "",
-        "default_resume_path": getattr(prof, "default_resume_path", "") if prof else "",
+        "resume_url": getattr(prof, "resume_url", "") or "" if prof else "",
     }
 
     return jsonify({

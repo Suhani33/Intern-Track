@@ -32,7 +32,7 @@ export default function ScheduleInterview() {
     try {
       await api.post(`/company/applications/${appId}/interview`, form);
       alert("Interview scheduled & invitation email sent!");
-      navigate("/hr/dashboard");
+      navigate("/hr");
     } catch (err) {
       alert(err.response?.data?.error || "Failed to schedule interview");
     } finally {
@@ -43,7 +43,7 @@ export default function ScheduleInterview() {
   return (
     <div className="max-w-3xl mx-auto px-4 py-8">
       <Link
-        to="/hr/dashboard"
+        to="/hr"
         className="inline-flex items-center gap-2 text-sm text-slate-600 hover:text-indigo-600 mb-6"
       >
         <ArrowLeft className="w-4 h-4" /> Back to HR Dashboard
@@ -71,7 +71,7 @@ export default function ScheduleInterview() {
               <div>
                 <p className="font-semibold text-slate-900">{applicant.student_name}</p>
                 <p className="text-xs text-slate-500">
-                  {applicant.student_email} â€¢ {applicant.internship_title} ({applicant.reference_id})
+                  {applicant.student_email} • {applicant.internship_title} ({applicant.reference_id})
                 </p>
               </div>
             </div>
@@ -161,7 +161,7 @@ export default function ScheduleInterview() {
 
           <div className="pt-2 flex items-center justify-end gap-3">
             <Link
-              to="/hr/dashboard"
+              to="/hr"
               className="px-5 py-2.5 rounded-xl border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50"
             >
               Cancel
